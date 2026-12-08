@@ -1,16 +1,15 @@
 """
 Notaso scraper for the Universidad de Puerto Rico, Mayagüez (UPRM).
 
-Scrapes https://notaso.com/universities/urpm/ to list a department's
-professors with their grade, and to show each professor's details and
+Scrapes https://notaso.com/universities/urpm/ to list the CIIC/INSO, ICOM
+or INEL professors with their grade, and to show each professor's details and
 student comments.
 
 Usage:
     python scraper.py                    # interactive menu
     python scraper.py ciic               # print the CIIC table and exit
     python scraper.py icom --sort nota   # sort by percentage
-    python scraper.py ciic --json profs.json   # also save everything as JSON
-    python scraper.py --list             # list every UPRM department on Notaso
+    python scraper.py inel --json profs.json   # also save everything as JSON
 """
 
 from __future__ import annotations
@@ -35,12 +34,13 @@ UNIVERSITY_URL = f"{BASE_URL}/universities/urpm/"
 TIMEOUT = 15  # seconds per request
 MAX_WORKERS = 8  # concurrent profile requests; keep low to be polite
 
-# Short names accepted in addition to the department slugs found on Notaso.
-DEPARTMENT_ALIASES = {
-    "ciic": "ciencias-de-computadora",
-    "icom": "ingenieria-de-computadoras",
-    "inel": "ingenieria-electrica",
-    "mate": "matematicas",
+# Supported departments: menu option -> (Notaso slug, display name).
+# CIIC and INSO share the same Notaso page (Ciencias de Computadora).
+DEPARTMENTS = {
+    "ciic": ("ciencias-de-computadora", "CIIC / INSO - Ciencias de Computadora"),
+    "inso": ("ciencias-de-computadora", "CIIC / INSO - Ciencias de Computadora"),
+    "icom": ("ingenieria-de-computadoras", "ICOM - Ingenieria de Computadoras"),
+    "inel": ("ingenieria-electrica", "INEL - Ingenieria Electrica"),
 }
 
 # Notaso encodes grades in CSS classes: gradeAlrg, gradeBsml, rate1sml, ...
@@ -124,19 +124,6 @@ def grade_letter(tag) -> str:
 # --------------------------------------------------------------------------- #
 # Scrapers
 # --------------------------------------------------------------------------- #
-def scrape_departments(session: requests.Session) -> dict[str, str]:
-    """Return {slug: display name} for every UPRM department on Notaso."""
-    soup = get_soup(session, UNIVERSITY_URL)
-    departments = {}
-    for a in soup.find_all("a", href=True):
-        match = re.fullmatch(r"/universities/urpm/([\w-]+)/", a["href"])
-        if match:
-            # The slip is "<span><b>count</b></span><p><b>Name</b></p>".
-            name_tag = a.select_one("p b") or a
-            departments[match.group(1)] = clean(name_tag.get_text()) or match.group(1)
-    return dict(sorted(departments.items()))
-
-
 def scrape_department(session: requests.Session, slug: str) -> list[Professor]:
     """Return the professors listed on a department page (one request)."""
     soup = get_soup(session, f"{UNIVERSITY_URL}{slug}/")
@@ -296,12 +283,6 @@ def save_json(professors: list[Professor], path: str) -> None:
 # --------------------------------------------------------------------------- #
 # Entry points
 # --------------------------------------------------------------------------- #
-def resolve_department(name: str, departments: dict[str, str]) -> Optional[str]:
-    key = name.strip().lower()
-    slug = DEPARTMENT_ALIASES.get(key, key)
-    return slug if slug in departments else None
-
-
 def load_department(session: requests.Session, slug: str, sort: str) -> list[Professor]:
     print(f"Buscando profesores en {UNIVERSITY_URL}{slug}/ ...")
     professors = scrape_department(session, slug)
@@ -310,30 +291,25 @@ def load_department(session: requests.Session, slug: str, sort: str) -> list[Pro
     return sort_professors(professors, sort)
 
 
-def interactive(session: requests.Session, departments: dict[str, str], sort: str) -> None:
+def interactive(session: requests.Session, sort: str) -> None:
     while True:
         clear()
         print("/" * 70)
         print(f"{'!!!!!BIENVENIDO!!!!!':^70}")
         print("/" * 70 + "\n")
-        print("Atajos: " + ", ".join(a.upper() for a in DEPARTMENT_ALIASES))
-        inp = input("Departamento (atajo o slug, 'lista' para ver todos, 'q' para salir): ")
-        if inp.strip().lower() in {"q", "salir", "exit"}:
+        inp = input("Selecciona un departamento (CIIC/INSO, ICOM, INEL) o 'q' para salir: ")
+        key = inp.strip().lower()
+        if key in {"q", "salir", "exit"}:
             return
-        if inp.strip().lower() == "lista":
-            for slug, name in departments.items():
-                print(f"  {slug:<32} {name}")
-            input("\nPresiona Enter para continuar...")
+        if key not in DEPARTMENTS:
+            input("Opcion incorrecta. Presiona Enter para intentar de nuevo...")
             continue
-        slug = resolve_department(inp, departments)
-        if slug is None:
-            input("Departamento no encontrado. Presiona Enter para continuar...")
-            continue
+        slug, dept_name = DEPARTMENTS[key]
 
         professors = load_department(session, slug, sort)
         while True:
             clear()
-            print(f"Departamento: {departments[slug]}\n")
+            print(f"Departamento: {dept_name}\n")
             print_table(professors)
             choice = input("\nNumero de profesor para ver comentarios ('m' menu, 'q' salir): ")
             choice = choice.strip().lower()
@@ -351,8 +327,10 @@ def interactive(session: requests.Session, departments: dict[str, str], sort: st
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Scraper de Notaso para UPRM.")
-    parser.add_argument("department", nargs="?", help="ciic, icom, ... o el slug del departamento")
-    parser.add_argument("--list", action="store_true", help="lista todos los departamentos")
+    parser.add_argument(
+        "department", nargs="?", type=str.lower, choices=DEPARTMENTS,
+        help="ciic/inso, icom o inel (sin esto se abre el menu)",
+    )
     parser.add_argument(
         "--sort", choices=("nombre", "nota", "evaluaciones"), default="nombre",
         help="orden de la tabla (default: nombre)",
@@ -362,28 +340,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     session = make_session()
     try:
-        departments = scrape_departments(session)
+        if args.department is None:
+            interactive(session, args.sort)
+            return 0
+        professors = load_department(session, DEPARTMENTS[args.department][0], args.sort)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 0
     except requests.RequestException as exc:
         print(f"No se pudo conectar a Notaso: {exc}", file=sys.stderr)
         return 1
-
-    if args.list:
-        for slug, name in departments.items():
-            print(f"{slug:<32} {name}")
-        return 0
-
-    if args.department is None:
-        try:
-            interactive(session, departments, args.sort)
-        except (KeyboardInterrupt, EOFError):
-            print()
-        return 0
-
-    slug = resolve_department(args.department, departments)
-    if slug is None:
-        print(f"Departamento desconocido: {args.department}. Usa --list.", file=sys.stderr)
-        return 2
-    professors = load_department(session, slug, args.sort)
     print()
     print_table(professors)
     if args.json:

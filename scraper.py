@@ -10,6 +10,8 @@ Usage:
     python scraper.py ciic               # print the CIIC table and exit
     python scraper.py icom --sort nota   # sort by percentage
     python scraper.py inel --json profs.json   # also save everything as JSON
+    python scraper.py ciic --desde 2022  # only professors reviewed since 2022
+    python scraper.py ciic --todos       # include professors with only old reviews
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from typing import Callable, Optional
 from urllib.parse import urljoin
 
@@ -42,6 +45,18 @@ DEPARTMENTS = {
     "inel": ("ingenieria-electrica", "INEL - Ingenieria Electrica"),
 }
 
+SORT_KEYS = ("nombre", "nota", "evaluaciones", "ultima")
+
+# A professor counts as current if they have a review from this year on.
+DEFAULT_SINCE_YEAR = 2020
+
+# Notaso dates look like "Dec. 3, 2026", "June 24, 2026" or "Sept. 9, 2019".
+MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"),
+    start=1,
+)}
+DATE_PATTERN = re.compile(r"([A-Za-z]+)\.? (\d{1,2}), (\d{4})")
+
 # Notaso encodes grades in CSS classes: gradeAlrg, gradeBsml, rate1sml, ...
 GRADE_CLASS = re.compile(r"^grade([A-F]?)(?:lrg|sml)$")
 RATE_CLASS = re.compile(r"^rate(\d+)sml$")
@@ -50,6 +65,20 @@ RATE_CLASS = re.compile(r"^rate(\d+)sml$")
 # --------------------------------------------------------------------------- #
 # Data models
 # --------------------------------------------------------------------------- #
+def parse_date(text: str) -> Optional[date]:
+    """Parse a Notaso comment date; returns None if it is not recognized."""
+    match = DATE_PATTERN.fullmatch(text.strip())
+    if not match:
+        return None
+    month = MONTHS.get(match.group(1)[:3].lower())
+    if month is None:
+        return None
+    try:
+        return date(int(match.group(3)), month, int(match.group(2)))
+    except ValueError:
+        return None
+
+
 @dataclass
 class Comment:
     author: str
@@ -71,6 +100,22 @@ class Professor:
     @property
     def slug(self) -> str:
         return self.url.rstrip("/").rsplit("/", 1)[-1]
+
+    @property
+    def last_review(self) -> Optional[date]:
+        """Date of the newest comment. Ratings without a comment are undated."""
+        dates = [d for c in self.comments if (d := parse_date(c.date))]
+        return max(dates, default=None)
+
+    def is_current(self, since_year: int = DEFAULT_SINCE_YEAR) -> bool:
+        """True if the professor has at least one review from since_year on."""
+        last = self.last_review
+        return last is not None and last.year >= since_year
+
+
+def filter_current(professors: list[Professor], since_year: int) -> list[Professor]:
+    """Keep professors with a review from since_year on; drop the rest."""
+    return [p for p in professors if p.is_current(since_year)]
 
 
 # --------------------------------------------------------------------------- #
@@ -250,17 +295,20 @@ def sort_professors(professors: list[Professor], key: str) -> list[Professor]:
         return sorted(professors, key=lambda p: (p.percent is None, -(p.percent or 0)))
     if key == "evaluaciones":
         return sorted(professors, key=lambda p: -(p.evaluation_count or 0))
+    if key == "ultima":  # newest review first
+        return sorted(professors, key=lambda p: p.last_review or date.min, reverse=True)
     return sorted(professors, key=lambda p: p.name.lower())
 
 
 def print_table(professors: list[Professor]) -> None:
-    print(f"{'Num.':>4}  {'Profesor':<34} {'Letra':^5} {'Nota':>7}  {'Evals':>5}")
-    print("-" * 62)
+    print(f"{'Num.':>4}  {'Profesor':<34} {'Letra':^5} {'Nota':>7}  {'Evals':>5}  {'Ultima':>6}")
+    print("-" * 70)
     for i, prof in enumerate(professors, start=1):
         evals = prof.evaluation_count if prof.evaluation_count is not None else "-"
+        last = prof.last_review.year if prof.last_review else "-"
         print(
             f"{i:>3}.  {prof.name[:34]:<34} {prof.letter or '-':^5} "
-            f"{fmt_percent(prof.percent)}  {evals:>5}"
+            f"{fmt_percent(prof.percent)}  {evals:>5}  {last:>6}"
         )
 
 
@@ -272,6 +320,7 @@ def print_professor(prof: Professor) -> None:
         "Perfil": prof.url,
         "Promedio": f"{fmt_percent(prof.percent).strip()}  (letra {prof.letter or 'N/A'})",
         "Evaluaciones": evals,
+        "Ultima resena": prof.last_review.isoformat() if prof.last_review else "N/A",
         **prof.details,
     }
     for label, value in rows.items():
@@ -286,9 +335,18 @@ def print_professor(prof: Professor) -> None:
 
 
 def save_json(professors: list[Professor], path: str) -> None:
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump([asdict(p) for p in professors], fh, ensure_ascii=False, indent=2)
+    write_json(professors, path)
     print(f"Guardado en {path}")
+
+
+def write_json(professors: list[Professor], path: str) -> None:
+    data = []
+    for prof in professors:
+        entry = asdict(prof)
+        entry["last_review"] = prof.last_review.isoformat() if prof.last_review else None
+        data.append(entry)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
 
 
 # --------------------------------------------------------------------------- #
@@ -310,10 +368,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="ciic/inso, icom o inel (sin esto se abre la interfaz interactiva)",
     )
     parser.add_argument(
-        "--sort", choices=("nombre", "nota", "evaluaciones"), default="nombre",
+        "--sort", choices=SORT_KEYS, default="nombre",
         help="orden de la tabla (default: nombre)",
     )
     parser.add_argument("--json", metavar="ARCHIVO", help="guarda profesores y comentarios en JSON")
+    parser.add_argument(
+        "--desde", type=int, default=DEFAULT_SINCE_YEAR, metavar="AÑO",
+        help=f"solo profesores con resenas desde este año (default: {DEFAULT_SINCE_YEAR})",
+    )
+    parser.add_argument(
+        "--todos", action="store_true",
+        help="incluye profesores sin resenas recientes (posiblemente ya no estan)",
+    )
     args = parser.parse_args(argv)
 
     session = make_session()
@@ -327,7 +393,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            run_tui(session, args.sort)
+            run_tui(session, args.sort, args.desde, only_current=not args.todos)
             return 0
         professors = load_department(session, DEPARTMENTS[args.department][0], args.sort)
     except (KeyboardInterrupt, EOFError):
@@ -336,6 +402,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     except requests.RequestException as exc:
         print(f"No se pudo conectar a Notaso: {exc}", file=sys.stderr)
         return 1
+    if not args.todos:
+        current = filter_current(professors, args.desde)
+        hidden = len(professors) - len(current)
+        if hidden:
+            print(
+                f"Ocultando {hidden} profesores sin resenas desde {args.desde} "
+                "(usa --todos para verlos)."
+            )
+        professors = current
     print()
     print_table(professors)
     if args.json:

@@ -6,10 +6,8 @@ Run it with `python scraper.py` (no arguments) or `python tui.py`.
 
 from __future__ import annotations
 
-import json
 import unicodedata
 import webbrowser
-from dataclasses import asdict
 from typing import Optional
 
 import requests
@@ -24,12 +22,15 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import DataTable, Footer, Header, Input, Static, Tab, Tabs
 
 from scraper import (
+    DEFAULT_SINCE_YEAR,
     DEPARTMENTS,
+    SORT_KEYS,
     Professor,
     make_session,
     scrape_all_profiles,
     scrape_department,
     sort_professors,
+    write_json,
 )
 
 # One tab per Notaso page; CIIC and INSO share one.
@@ -47,7 +48,6 @@ GRADE_COLORS = {
     "F": "bold red",
 }
 
-SORT_LABELS = {"nombre": "nombre", "nota": "nota", "evaluaciones": "evaluaciones"}
 
 
 def fold(text: str) -> str:
@@ -90,6 +90,8 @@ def render_professor(prof: Professor) -> Group:
     info.add_row("Letra", grade_text(prof.letter, "left"))
     info.add_row("Evaluaciones", str(prof.evaluation_count or 0))
     info.add_row("Comentarios", str(prof.comment_count or 0))
+    last = prof.last_review
+    info.add_row("Ultima resena", last.isoformat() if last else Text("sin fecha", style="dim"))
     for label, value in prof.details.items():
         cell = grade_text(value, "left") if value in GRADE_COLORS else Text(value)
         info.add_row(label, cell)
@@ -124,6 +126,7 @@ class NotasoApp(App):
         Binding("3", "department('inel')", "INEL"),
         Binding("slash", "focus_search", "Buscar"),
         Binding("s", "cycle_sort", "Ordenar"),
+        Binding("a", "toggle_current", "Activos/Todos"),
         Binding("o", "open_profile", "Abrir perfil"),
         Binding("r", "reload", "Recargar"),
         Binding("j", "export_json", "Exportar JSON"),
@@ -131,10 +134,18 @@ class NotasoApp(App):
         Binding("q", "quit", "Salir"),
     ]
 
-    def __init__(self, session: Optional[requests.Session] = None, sort: str = "nombre"):
+    def __init__(
+        self,
+        session: Optional[requests.Session] = None,
+        sort: str = "nombre",
+        since_year: int = DEFAULT_SINCE_YEAR,
+        only_current: bool = True,
+    ):
         super().__init__()
         self.session = session or make_session()
         self.sort_key = sort
+        self.since_year = since_year
+        self.only_current = only_current
         self.cache: dict[str, list[Professor]] = {}
         self.current_dept = "ciic"
         self.shown: list[Professor] = []
@@ -157,6 +168,7 @@ class NotasoApp(App):
         table.add_column("Letra", key="letra")
         table.add_column("Nota", key="nota")
         table.add_column("Evals", key="evaluaciones")
+        table.add_column("Ultima", key="ultima")
         table.focus()
         # Activating the first tab triggers the first load.
 
@@ -203,8 +215,16 @@ class NotasoApp(App):
         self.call_from_thread(finish)
 
     # ------------------------------------------------------------- table
-    def refresh_table(self) -> None:
+    def department_professors(self) -> list[Professor]:
+        """Cached professors of the current tab, after the activity filter."""
         professors = self.cache.get(self.current_dept, [])
+        if self.only_current:
+            professors = [p for p in professors if p.is_current(self.since_year)]
+        return professors
+
+    def refresh_table(self) -> None:
+        professors = self.department_professors()
+        hidden = len(self.cache.get(self.current_dept, [])) - len(professors)
         query = fold(self.query_one("#search", Input).value.strip())
         if query:
             professors = [p for p in professors if query in fold(p.name)]
@@ -220,16 +240,30 @@ class NotasoApp(App):
                 justify="right",
             )
             evals = Text(str(prof.evaluation_count or 0), justify="right")
-            table.add_row(prof.name, grade_text(prof.letter), nota, evals, key=prof.url)
+            last = prof.last_review
+            last_cell = (
+                Text(str(last.year), justify="right",
+                     style="" if last.year >= self.since_year else "dim")
+                if last else Text("-", style="dim", justify="right")
+            )
+            table.add_row(
+                prof.name, grade_text(prof.letter), nota, evals, last_cell, key=prof.url
+            )
 
         if previous in self.shown:
             table.move_cursor(row=self.shown.index(previous))
         self.show_professor(self.selected_professor())
 
-        total = len(self.cache.get(self.current_dept, []))
+        total = len(professors)
         shown = f"{len(self.shown)} de {total}" if query else str(total)
+        if self.only_current:
+            scope = f"activos desde {self.since_year}"
+            if hidden:
+                scope += f" ({hidden} ocultos, 'a' para verlos)"
+        else:
+            scope = "todos"
         self.set_status(
-            f"{TABS[self.current_dept]}: {shown} profesores · orden: {self.sort_key}"
+            f"{TABS[self.current_dept]}: {shown} profesores {scope} · orden: {self.sort_key}"
         )
 
     def selected_professor(self) -> Optional[Professor]:
@@ -282,7 +316,7 @@ class NotasoApp(App):
         self.query_one(DataTable).focus()
 
     def action_cycle_sort(self) -> None:
-        keys = list(SORT_LABELS)
+        keys = list(SORT_KEYS)
         self.sort_key = keys[(keys.index(self.sort_key) + 1) % len(keys)]
         self.refresh_table()
 
@@ -299,14 +333,21 @@ class NotasoApp(App):
         self.load_department(self.current_dept)
 
     def action_export_json(self) -> None:
-        professors = self.cache.get(self.current_dept)
+        professors = self.department_professors()
         if not professors:
             self.notify("Nada que exportar todavia.", severity="warning")
             return
         path = f"{self.current_dept}.json"
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump([asdict(p) for p in professors], fh, ensure_ascii=False, indent=2)
-        self.notify(f"Guardado en {path}")
+        write_json(professors, path)
+        self.notify(f"Guardado en {path} ({len(professors)} profesores)")
+
+    def action_toggle_current(self) -> None:
+        self.only_current = not self.only_current
+        if self.only_current:
+            self.notify(f"Solo profesores con resenas desde {self.since_year}")
+        else:
+            self.notify("Mostrando todos los profesores")
+        self.refresh_table()
 
     def check_action(self, action: str, parameters: tuple) -> Optional[bool]:
         # Letter keys type into the search box instead of triggering actions.
@@ -315,8 +356,13 @@ class NotasoApp(App):
         return True
 
 
-def run_tui(session: Optional[requests.Session] = None, sort: str = "nombre") -> None:
-    NotasoApp(session, sort).run()
+def run_tui(
+    session: Optional[requests.Session] = None,
+    sort: str = "nombre",
+    since_year: int = DEFAULT_SINCE_YEAR,
+    only_current: bool = True,
+) -> None:
+    NotasoApp(session, sort, since_year, only_current).run()
 
 
 if __name__ == "__main__":

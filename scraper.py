@@ -6,7 +6,7 @@ or INEL professors with their grade, and to show each professor's details and
 student comments.
 
 Usage:
-    python scraper.py                    # interactive menu
+    python scraper.py                    # interactive TUI (tui.py)
     python scraper.py ciic               # print the CIIC table and exit
     python scraper.py icom --sort nota   # sort by percentage
     python scraper.py inel --json profs.json   # also save everything as JSON
@@ -16,12 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urljoin
 
 import requests
@@ -210,26 +209,38 @@ def parse_comments(soup: BeautifulSoup) -> list[Comment]:
     return comments
 
 
-def scrape_all_profiles(session: requests.Session, professors: list[Professor]) -> None:
-    """Fetch every profile concurrently; failures leave that entry partial."""
+def scrape_all_profiles(
+    session: requests.Session,
+    professors: list[Professor],
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> list[str]:
+    """
+    Fetch every profile concurrently. A profile that fails to load is left
+    partial. Calls on_progress(done, total) after each profile and returns
+    one error message per failed profile.
+    """
 
-    def work(prof: Professor) -> None:
+    def work(prof: Professor) -> Optional[str]:
         try:
             scrape_professor(session, prof)
         except requests.RequestException as exc:
-            print(f"  ! No se pudo cargar {prof.url}: {exc}", file=sys.stderr)
+            return f"No se pudo cargar {prof.url}: {exc}"
+        return None
 
+    errors = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        list(pool.map(work, professors))
+        futures = [pool.submit(work, prof) for prof in professors]
+        for done, future in enumerate(as_completed(futures), start=1):
+            if (error := future.result()) is not None:
+                errors.append(error)
+            if on_progress:
+                on_progress(done, len(professors))
+    return errors
 
 
 # --------------------------------------------------------------------------- #
 # Presentation
 # --------------------------------------------------------------------------- #
-def clear() -> None:
-    os.system("cls" if os.name == "nt" else "clear")
-
-
 def fmt_percent(value: Optional[float]) -> str:
     return f"{value:6.2f}%" if value is not None else "    N/A"
 
@@ -287,49 +298,16 @@ def load_department(session: requests.Session, slug: str, sort: str) -> list[Pro
     print(f"Buscando profesores en {UNIVERSITY_URL}{slug}/ ...")
     professors = scrape_department(session, slug)
     print(f"{len(professors)} profesores encontrados. Cargando perfiles...")
-    scrape_all_profiles(session, professors)
+    for error in scrape_all_profiles(session, professors):
+        print(f"  ! {error}", file=sys.stderr)
     return sort_professors(professors, sort)
-
-
-def interactive(session: requests.Session, sort: str) -> None:
-    while True:
-        clear()
-        print("/" * 70)
-        print(f"{'!!!!!BIENVENIDO!!!!!':^70}")
-        print("/" * 70 + "\n")
-        inp = input("Selecciona un departamento (CIIC/INSO, ICOM, INEL) o 'q' para salir: ")
-        key = inp.strip().lower()
-        if key in {"q", "salir", "exit"}:
-            return
-        if key not in DEPARTMENTS:
-            input("Opcion incorrecta. Presiona Enter para intentar de nuevo...")
-            continue
-        slug, dept_name = DEPARTMENTS[key]
-
-        professors = load_department(session, slug, sort)
-        while True:
-            clear()
-            print(f"Departamento: {dept_name}\n")
-            print_table(professors)
-            choice = input("\nNumero de profesor para ver comentarios ('m' menu, 'q' salir): ")
-            choice = choice.strip().lower()
-            if choice == "q":
-                return
-            if choice == "m":
-                break
-            if not choice.isdigit() or not 1 <= int(choice) <= len(professors):
-                input("Ingresa un numero valido. Presiona Enter...")
-                continue
-            clear()
-            print_professor(professors[int(choice) - 1])
-            input("\nPresiona Enter para regresar a la lista...")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Scraper de Notaso para UPRM.")
     parser.add_argument(
         "department", nargs="?", type=str.lower, choices=DEPARTMENTS,
-        help="ciic/inso, icom o inel (sin esto se abre el menu)",
+        help="ciic/inso, icom o inel (sin esto se abre la interfaz interactiva)",
     )
     parser.add_argument(
         "--sort", choices=("nombre", "nota", "evaluaciones"), default="nombre",
@@ -341,7 +319,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     session = make_session()
     try:
         if args.department is None:
-            interactive(session, args.sort)
+            try:
+                from tui import run_tui
+            except ImportError:
+                print(
+                    "La interfaz interactiva necesita Textual: pip install -r requirements.txt",
+                    file=sys.stderr,
+                )
+                return 1
+            run_tui(session, args.sort)
             return 0
         professors = load_department(session, DEPARTMENTS[args.department][0], args.sort)
     except (KeyboardInterrupt, EOFError):

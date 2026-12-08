@@ -8,10 +8,22 @@ Install the dependencies:
 ```
 pip install -r requirements.txt
 ```
-Interactive menu:
+Interactive terminal UI:
 ```
 python scraper.py
 ```
+| Key | Action |
+| --- | --- |
+| `1` `2` `3` | Switch to CIIC/INSO, ICOM or INEL (or click the tabs) |
+| `↑` `↓` | Move through professors; details and comments update on the right |
+| `Enter` | Jump to the comments to scroll them (`Esc` to go back) |
+| `/` | Search by name (accents optional: `schutz` finds Schütz) |
+| `s` | Change sort order: name, grade, evaluations (or click a column header) |
+| `o` | Open the professor's Notaso page in your browser |
+| `j` | Export the current department to `<dept>.json` |
+| `r` | Reload from Notaso |
+| `q` | Quit |
+
 Print one department's table and exit (`ciic` or `inso`, `icom`, `inel`):
 ```
 python scraper.py ciic --sort nota
